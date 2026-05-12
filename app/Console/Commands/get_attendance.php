@@ -39,49 +39,74 @@ class get_attendance extends Command
     public function handle()
     {
         ini_set('memory_limit', '-1');
-        //
         info("START Get Attendance");
-        $location = config('app.location');
-        $address = explode(',',config('app.address'));
-        $name = config('app.name');
-        foreach($address as $add)
-        {
-            $zk = new ZKTeco($add);
-            $zk->connect();   
-            $system = config('app.system');
-            $attendances = collect($zk->getAttendance());
-            $client = new \GuzzleHttp\Client();
-            $request = $client->get($system."/get-last-id/".$add);
-            
-            $response = json_decode($request->getBody());
-            // info($attendances->toArray());
-            if($response->id)
-            {
 
-                $attendances = $attendances->where('timestamp','>=',$response->id)->take(200);
+        $address     = explode(',', config('app.address'));
+        $name        = config('app.name');
+        $system      = config('app.system');
+        $twoMonthsAgo = date('Y-m-d 00:00:00', strtotime('-2 months'));
+        $fallback    = date('Y-m-d 00:00:00', strtotime('2024-07-01'));
+        $client      = new \GuzzleHttp\Client();
+
+        foreach ($address as $add) {
+            $zk = new ZKTeco($add);
+            $zk->connect();
+
+            $lastResponse = json_decode($client->get($system . "/get-last-id/" . $add)->getBody());
+            $cutoff = $lastResponse->id ?: $fallback;
+
+            // Single pass: sanitize id, bucket into toSend and oldRecords
+            $toSend     = [];
+            $oldRecords = [];
+            foreach ($zk->getAttendance() as $att) {
+                $att['id'] = preg_replace('/[^\x20-\x7E]/', '', $att['id']);
+
+                if ($att['timestamp'] < $twoMonthsAgo) {
+                    $oldRecords[] = $att;
+                }
+
+                if (count($toSend) < 200 && $att['timestamp'] >= $cutoff) {
+                    $toSend[] = $att;
+                }
             }
-            else
-            {
-                $attendances = $attendances->where('timestamp','>=',date('Y-m-d 00:00:00',strtotime('2024-07-01')))->take(200);
-            }
-            // info($attendances->toArray());
-            $requestContent = [
+
+            $client->request('POST', $system . "/save-attendance", [
                 'headers' => [
-                    'Accept' => 'application/json',
-                    'Content-Type' => 'application/json'
+                    'Accept'       => 'application/json',
+                    'Content-Type' => 'application/json',
                 ],
-                'json' => [ 
-                    'data' => $attendances->toArray(),
-                    'location' => $name,
-                    'ip_address' => $add
-                ]
-            ];
-            $client = new \GuzzleHttp\Client();
-    
-            $apiRequest = $client->request('POST', $system."/save-attendance", $requestContent);
-    
-            $response = json_decode($apiRequest->getBody());
-            $zk->disconnect();   
+                'json' => [
+                    'data'       => $toSend,
+                    'location'   => $name,
+                    'ip_address' => $add,
+                ],
+            ]);
+
+            if (!empty($oldRecords)) {
+                info("Clearing old attendance logs from device " . $add);
+
+                $logPath = storage_path('logs/deleted_attendance_' . str_replace('.', '_', $add) . '_' . date('Y-m-d') . '.txt');
+                $lines = [
+                    "Deleted Attendance Log - Device: {$add} - Cleared on: " . date('Y-m-d H:i:s'),
+                    str_repeat('-', 60),
+                ];
+                foreach ($oldRecords as $rec) {
+                    $lines[] = implode(' | ', [
+                        'UID: '       . $rec['uid'],
+                        'ID: '        . $rec['id'],
+                        'State: '     . $rec['state'],
+                        'Timestamp: ' . $rec['timestamp'],
+                        'Type: '      . $rec['type'],
+                    ]);
+                }
+                $lines[] = str_repeat('-', 60);
+                $lines[] = 'Total deleted: ' . count($oldRecords);
+                file_put_contents($logPath, implode(PHP_EOL, $lines) . PHP_EOL, FILE_APPEND);
+
+                $zk->clearAttendance();
+            }
+
+            $zk->disconnect();
         }
 
         info("End Get Attendance");
